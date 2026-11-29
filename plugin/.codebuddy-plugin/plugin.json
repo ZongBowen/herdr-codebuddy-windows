@@ -1,0 +1,5 @@
+{
+  "name": "herdr-codebuddy-status",
+  "version": "0.1.0",
+  "description": "Report CodeBuddy lifecycle state to Herdr"
+}

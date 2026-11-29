@@ -1,0 +1,4 @@
+{
+  "description": "herdr CodeBuddy status bridge",
+  "modules": ["./register.ts"]
+}

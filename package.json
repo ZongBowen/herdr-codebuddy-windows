@@ -1,0 +1,14 @@
+{
+  "name": "herdr-codebuddy-windows",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "herdr-codebuddy": "bin/herdr-codebuddy.mjs"
+  },
+  "scripts": {
+    "build": "pwsh -NoProfile -File build.ps1",
+    "test": "pwsh -NoProfile -File test/native.ps1",
+    "doctor": "node bin/herdr-codebuddy.mjs doctor --json"
+  }
+}

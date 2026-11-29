@@ -1,0 +1,11 @@
+{
+  "programs": {
+    "codebuddy": {
+      "name": "CodeBuddy",
+      "icon": "icons/agent.svg",
+      "run": ["herdr-codebuddy", "run"],
+      "match": ["herdr-codebuddy", "cbc"],
+      "tint": true
+    }
+  }
+}
