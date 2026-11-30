@@ -8,7 +8,7 @@
   },
   "scripts": {
     "build": "pwsh -NoProfile -File build.ps1",
-    "test": "pwsh -NoProfile -File test/native.ps1",
+    "test": "pwsh -NoProfile -File test/native.ps1 && node --experimental-strip-types test/mod.mjs && python test/launcher.py",
     "doctor": "node bin/herdr-codebuddy.mjs doctor --json"
   }
 }

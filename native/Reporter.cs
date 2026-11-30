@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO.Pipes;
+using System.IO;
 using System.Security.Principal;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -15,18 +16,23 @@ internal static class Reporter
             !int.TryParse(args[1], out seq) || seq < 1) return 2;
         try {
             var report = Send(args[0], seq, args[2]);
-            return report.Wait(250) && report.Result ? 0 : 1;
-        } catch (Exception) { return 1; }
+            return report.Wait(240) ? report.Result : 4;
+        } catch (Exception) { return 3; }
     }
 
-    static async Task<bool> Send(string route, int seq, string body)
+    static async Task<int> Send(string route, int seq, string body)
     {
         using (var pipe = new NamedPipeClientStream(".", "herdr-codebuddy-" + route,
             PipeDirection.InOut, PipeOptions.Asynchronous, TokenImpersonationLevel.Identification)) {
-            await pipe.ConnectAsync(250);
-            await Wire.Write(pipe, body, CancellationToken.None);
-            var ack = Wire.Json.Deserialize<Dictionary<string, object>>(await Wire.Read(pipe, CancellationToken.None));
-            return Equals(ack["ok"], true) && Equals(ack["seq"], seq) && Equals(ack["v"], 1);
+            try { await pipe.ConnectAsync(100); } catch (TimeoutException) { return 3; }
+            try {
+                await Wire.Write(pipe, body, CancellationToken.None);
+                var ack = Wire.Json.Deserialize<Dictionary<string, object>>(await Wire.Read(pipe, CancellationToken.None));
+                if (!Equals(ack["seq"], seq) || !Equals(ack["v"], 1)) return 6;
+                return Equals(ack["ok"], true) ? 0 : 5;
+            } catch (IOException) { return 6; }
+            catch (ArgumentException) { return 6; }
+            catch (KeyNotFoundException) { return 6; }
         }
     }
 }

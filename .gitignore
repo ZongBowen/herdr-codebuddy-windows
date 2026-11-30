@@ -1,3 +1,4 @@
 /.tmp/
 /bin/*.exe
 /plugin/bin/*.exe
+__pycache__/

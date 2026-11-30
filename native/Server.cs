@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
+using System.Threading.Tasks;
 using System.IO;
 using System.IO.Pipes;
 using System.Security.AccessControl;
@@ -9,11 +11,13 @@ using System.Threading;
 internal sealed class Server : IDisposable
 {
     static readonly HashSet<string> Fields = new HashSet<string> {
-        "event", "session_id", "turn_id", "request_id", "generation_id", "notification_type", "reason", "route", "terminal_id"
+        "event", "session_id", "turn_id", "request_id", "generation_id", "notification_type",
+        "reason", "route", "terminal_id", "source", "decision", "kind", "drops", "failures"
     };
     static readonly HashSet<string> Events = new HashSet<string> {
-        "session.start", "turn.start", "turn.complete", "session.end", "classic.PermissionRequest",
-        "classic.Notification", "tool.call.complete"
+        "session.start", "prompt.submit", "turn.start", "turn.complete", "session.compact", "session.end",
+        "classic.PermissionRequest", "classic.Notification", "classic.Elicitation",
+        "classic.ElicitationResult", "classic.Stop", "tool.call.complete"
     };
     readonly string route, terminal;
     NamedPipeServerStream pipe;
@@ -24,19 +28,46 @@ internal sealed class Server : IDisposable
     volatile bool closed;
     int maxSeq, received, applied, written;
     string published, lastBody;
+    int reopenFailures, writeFailures;
 
-    internal Server(string route, string terminal, Action<string> emit)
+    sealed class Publication
+    {
+        internal string State;
+        internal readonly TaskCompletionSource<bool> Done = new TaskCompletionSource<bool>();
+    }
+    readonly BlockingCollection<Publication> output = new BlockingCollection<Publication>(64);
+    Publication latest;
+    readonly Thread writer;
+    readonly bool diagnostics;
+    readonly FirstMessage first;
+    readonly Func<NamedPipeServerStream> open;
+    readonly string marker = Launcher.Env("HERDR_CODEBUDDY_MOD_MARKER");
+    readonly string started = System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime().ToString("o");
+    int rejected, framesFailed, drops;
+    int[] failures = new int[4];
+    string lastEvent, sessionId, lastTime;
+    bool listening = true;
+
+    internal Server(string route, string terminal, Action<string> emit, bool diagnostics = false,
+        Func<NamedPipeServerStream> open = null, FirstMessage first = null)
     {
         this.route = route;
         this.terminal = terminal;
         this.emit = emit;
+        this.diagnostics = diagnostics;
+        this.first = first;
+        this.open = open ?? Open;
         acl = new PipeSecurity();
         acl.SetAccessRuleProtection(true, false);
         acl.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
             PipeAccessRights.FullControl, AccessControlType.Deny));
         using (var user = WindowsIdentity.GetCurrent())
             acl.AddAccessRule(new PipeAccessRule(user.User, PipeAccessRights.FullControl, AccessControlType.Allow));
-        pipe = Open();
+        pipe = this.open();
+        writer = new Thread(WriteLoop) { IsBackground = true };
+        writer.Start();
+        if (first != null) first.Changed = Snapshot;
+        Snapshot();
         new Thread(Serve) { IsBackground = true }.Start();
     }
 
@@ -62,15 +93,31 @@ internal sealed class Server : IDisposable
                     connection.ReadAsync(new byte[1], 0, 1, budget.Token).GetAwaiter().GetResult();
                 }
             } catch (Exception e) {
-                if (!closed) Launcher.Debug("pipe " + e.GetType().Name);
+                if (!closed) { Interlocked.Increment(ref framesFailed); Launcher.Debug("pipe " + e.GetType().Name); }
             }
             lock (gate) {
                 connection.Dispose();
                 if (closed) return;
-                try { pipe = Open(); }
-                catch (IOException) { Launcher.Debug("pipe reopen failed"); return; }
+                if (!Reopen()) break;
             }
         }
+        Snapshot();
+    }
+
+    bool Reopen()
+    {
+        for (var attempt = 1; attempt <= 5 && !closed; attempt++) {
+            try {
+                pipe = this.open();
+                return true;
+            } catch (IOException) {
+                reopenFailures++;
+                Launcher.Debug(String.Format("pipe reopen failed attempt={0}", attempt));
+                Thread.Sleep(25 * attempt);
+            }
+        }
+        listening = false; Launcher.Debug("pipe reopen exhausted");
+        return false;
     }
 
     internal static string Validate(Dictionary<string, object> obj, string route, string terminal)
@@ -87,6 +134,10 @@ internal sealed class Server : IDisposable
         if (Wire.Field(obj, "terminal_id") != terminal) return "terminal_mismatch";
         if (!Events.Contains(Wire.Field(obj, "event"))) return "unknown_event";
         if (Wire.Field(obj, "session_id") == null) return "missing_session";
+        var kind = Wire.Field(obj, "kind");
+        if (kind != null && kind != "permission" && kind != "question") return "invalid_kind";
+        var counters = Wire.Field(obj, "failures");
+        if (counters != null && !System.Text.RegularExpressions.Regex.IsMatch(counters, @"\A\d{1,9}(,\d{1,9}){3}\z")) return "invalid_counters";
         return null;
     }
 
@@ -96,36 +147,107 @@ internal sealed class Server : IDisposable
         var error = Validate(obj, route, terminal);
         object rawSeq;
         int seq = obj != null && obj.TryGetValue("seq", out rawSeq) && rawSeq is int ? (int)rawSeq : 0;
+        Publication wait = null;
         lock (gate) {
             received++;
             if (closed) error = "closed";
             if (error == null && (seq < maxSeq || (seq == maxSeq && body != lastBody))) error = "sequence_out_of_order";
-            if (error != null) return Wire.Json.Serialize(new { v = 1, seq, ok = false, error });
-            if (seq != maxSeq) {
-                status.Apply(obj);
-                maxSeq = seq;
-                lastBody = body;
-                applied++;
+            if (error == null) {
+                if (seq != maxSeq) {
+                    status.Apply(obj);
+                    maxSeq = seq;
+                    lastBody = body;
+                    lastEvent = Wire.Field(obj, "event");
+                    lastTime = DateTime.UtcNow.ToString("o");
+                    if (status.Session != null && sessionId != status.Session) {
+                        sessionId = status.Session;
+                        Guid sessionGuid;
+                        if (diagnostics && Guid.TryParse(sessionId, out sessionGuid))
+                            Diagnostics.Save(Path.Combine("sessions", Launcher.Scope() + "-" + sessionGuid.ToString("N")),
+                                new { session_id = sessionId, cwd = Environment.CurrentDirectory, core = Launcher.Env("HC_TERMINAL_SOCKET") });
+                    }
+                    int.TryParse(Wire.Field(obj, "drops"), out drops);
+                    var counters = Wire.Field(obj, "failures");
+                    if (counters != null) failures = Array.ConvertAll(counters.Split(','), int.Parse);
+                    applied++;
+                }
+                if (status.Current != null) {
+                    if (latest == null || latest.State != status.Current ||
+                        (latest.Done.Task.IsCompleted && !latest.Done.Task.Result)) {
+                        var item = new Publication { State = status.Current };
+                        if (output.TryAdd(item)) latest = item;
+                        else error = "output_full";
+                    }
+                    wait = latest;
+                }
             }
-            if (published != status.Current) {
-                emit(status.Current);
-                published = status.Current;
-                written++;
+        }
+        if (error == null && wait != null) {
+            if (!wait.Done.Task.Wait(100)) error = "output_busy";
+            else if (!wait.Done.Task.Result) error = "write_failed";
+        }
+        if (error != null) Interlocked.Increment(ref rejected);
+        else if (first != null && Wire.Field(obj, "event") == "session.start" &&
+            status.Session == Wire.Field(obj, "session_id") && status.Current == "idle") first.Ready();
+        Snapshot();
+        return error == null ? Wire.Json.Serialize(new { v = 1, seq, ok = true })
+            : Wire.Json.Serialize(new { v = 1, seq, ok = false, error });
+    }
+
+    void WriteLoop()
+    {
+        foreach (var item in output.GetConsumingEnumerable()) {
+            try {
+                if (item.State != published && (item.State != "clear" || published != null)) {
+                    emit(item.State);
+                    published = item.State;
+                    Interlocked.Increment(ref written);
+                }
+                item.Done.SetResult(true);
+            } catch {
+                Interlocked.Increment(ref writeFailures);
+                item.Done.SetResult(false);
             }
-            Launcher.Debug(String.Format("seq={0} event={1} state={2}", seq, Wire.Field(obj, "event"), published));
-            return Wire.Json.Serialize(new { v = 1, seq, ok = true });
         }
     }
+
+    void Snapshot()
+    {
+        if (!diagnostics) return;
+        lock (snapshotGate) {
+            object snapshot;
+            lock (gate) snapshot = new { terminal, bridge_pid = System.Diagnostics.Process.GetCurrentProcess().Id,
+                first_message = first == null ? null : first.Result, session_id = sessionId, cwd = Environment.CurrentDirectory,
+                core = Launcher.Env("HC_TERMINAL_SOCKET"), route_active = !closed && listening, listener_failed = !listening,
+                bridge_started = started, marker = closed ? null : Path.GetFileName(marker),
+                mod_loaded = applied > 0 || File.Exists(marker), mod_observed = applied > 0,
+                last_event = lastEvent, last_event_utc = lastTime,
+                received, applied, ignored = status.Ignored, unresolved = status.Unresolved, osc_written = written,
+                rejected, frame_failures = framesFailed, write_failures = writeFailures, reopen_failures = reopenFailures,
+                queue_drops = drops, reporter_connect = failures[0], reporter_timeout = failures[1],
+                reporter_rejected = failures[2], reporter_frame = failures[3] };
+            Diagnostics.Save(Launcher.Scope(), snapshot);
+        }
+    }
+    readonly object snapshotGate = new object();
 
     internal void Finish()
     {
         lock (gate) {
             if (closed) return;
             closed = true;
-            if (published != null) { emit("clear"); written++; }
-            Launcher.Debug(String.Format("received={0} applied={1} osc_written={2}", received, applied, written));
+            // Retire queued writes before the final clear. A blocked WriteFile cannot hold gate.
+            Publication old;
+            while (output.TryTake(out old)) old.Done.TrySetResult(false);
+            output.Add(new Publication { State = "clear" });
+            output.CompleteAdding();
+            pipe.Dispose();
+        }
+        writer.Join(500);
+        Snapshot();
+        if (diagnostics && marker != null) {
+            try { File.Delete(marker); } catch (IOException) {}
         }
     }
-
-    public void Dispose() { lock (gate) { closed = true; pipe.Dispose(); } }
+    public void Dispose() { Finish(); }
 }

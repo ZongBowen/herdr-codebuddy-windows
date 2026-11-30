@@ -3,8 +3,14 @@
     "codebuddy": {
       "name": "CodeBuddy",
       "icon": "icons/agent.svg",
-      "run": ["herdr-codebuddy", "run"],
-      "match": ["herdr-codebuddy", "cbc"],
+      "run": ["herdr-codebuddy-app", "run"],
+      "match": ["herdr-codebuddy", "herdr-codebuddy-app", "cbc"],
+      "tint": true
+    },
+    "codebuddy-resume": {
+      "name": "Resume CodeBuddy",
+      "icon": "icons/agent.svg",
+      "run": ["herdr-codebuddy-app", "resume"],
       "tint": true
     }
   }

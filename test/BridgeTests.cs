@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Pipes;
 using System.Threading;
+using System.Diagnostics;
 
 internal static class BridgeTests
 {
@@ -26,6 +27,44 @@ internal static class BridgeTests
     {
         try { Run(); return 0; }
         catch (Exception e) { Console.Error.WriteLine(e.GetBaseException().Message); return 1; }
+    }
+
+    static void Faults()
+    {
+        string route = Guid.NewGuid().ToString("N");
+        var start = new { v = 1, seq = 1, route, terminal_id = "t1", session_id = "s", @event = "session.start" };
+        int opened = 0, writes = 0;
+        Func<NamedPipeServerStream> open = () => {
+            if (Interlocked.Increment(ref opened) == 2) throw new IOException("temporary listener failure");
+            return new NamedPipeServerStream("herdr-codebuddy-" + route, PipeDirection.InOut, 1,
+                PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        };
+        using (var bridge = new Server(route, "t1", state => {
+            if (++writes == 1 || state == "clear") throw new IOException("injected write failure");
+        }, false, open)) {
+            Check(Equals(Send(route, start)["error"], "write_failed"), "failed OSC acknowledged");
+            Check(Equals(Send(route, start)["ok"], true) && writes == 2 && opened >= 3, "identical replay after reopen");
+            bridge.Finish();
+            Check(writes == 3, "clear failure did not reach writer");
+        }
+        foreach (var exit in new[] { 0, 37 }) {
+            var child = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/d /c exit " + exit)
+                { UseShellExecute = false, CreateNoWindow = true };
+            Check(Launcher.WithCleanup(() => Launcher.Start(child), () => { throw new IOException("clear failed"); }) == exit,
+                "cleanup replaced CLI exit code");
+        }
+        route = Guid.NewGuid().ToString("N");
+        var release = new ManualResetEvent(false);
+        using (var bridge = new Server(route, "t1", state => release.WaitOne())) {
+            try {
+                var clock = Stopwatch.StartNew();
+                var ack = Send(route, new { v = 1, seq = 1, route, terminal_id = "t1", session_id = "s", @event = "session.start" });
+                Check(Equals(ack["error"], "output_busy") && clock.ElapsedMilliseconds < 1000, "backpressure blocked ACK");
+                clock.Restart();
+                bridge.Finish();
+                Check(clock.ElapsedMilliseconds < 1500, "backpressure blocked Finish");
+            } finally { release.Set(); }
+        }
     }
 
     static void Run()
@@ -56,23 +95,42 @@ internal static class BridgeTests
             send("turn.start", "s", "t", null, null);
             send("classic.Notification", "s", null, null, null);
             send("classic.PermissionRequest", "s", null, "a", null);
-            Check(frames.Count == 2, "false permission status");
-            send("classic.Notification", "s", null, null, null);
+            Check(frames.Count == 3, "out-of-order permission status");
             send("tool.call.complete", "s", null, "unrelated", null);
             send("turn.complete", "s", "t", null, "answer");
-            Check(frames.Count == 3, "unrelated result cleared permission");
+            Check(frames.Count == 4 && frames[3] == "error", "blocked turn did not recover");
+            send("turn.start", "s", "t2", null, null);
+            send("classic.PermissionRequest", "s", null, "b", null);
+            send("classic.Notification", "s", null, null, null);
+            send("tool.call.complete", "s", null, "b", null);
+            Check(frames.Count == 7 && frames[6] == "working", "permission completion");
+            send("turn.complete", "s", "t2", null, "answer");
             send("tool.call.complete", "s", null, "a", null);
             send("turn.complete", "s", "old", null, "answer");
-            send("turn.complete", "s", "t", null, "answer");
+            send("turn.start", "s", "t3", null, null);
+            send("classic.Elicitation", "s", "t3", "q", null);
+            send("classic.PermissionRequest", "s", null, "p1", null);
+            send("classic.PermissionRequest", "s", null, "p2", null);
+            send("classic.Notification", "s", null, null, null);
+            send("classic.Notification", "s", null, null, null);
+            send("tool.call.complete", "s", null, "p1", null);
+            send("classic.ElicitationResult", "s", "t3", "q", null);
+            Check(frames[frames.Count - 1] == "blocked:kind=permission", "question released unrelated permission");
+            send("tool.call.complete", "s", null, "p2", null);
+            send("turn.complete", "s", "t3", null, "answer");
+            send("turn.start", "s", "t4", null, null);
+            send("turn.complete", "s", "t4", null, "unexpected");
+            send("turn.complete", "s", "t4", null, "answer");
             send("session.end", "s", null, null, null);
             send("session.start", "s", null, null, null);
             bridge.Finish();
             bridge.Finish();
         }
-        Check(string.Join(",", frames) == "idle,working,blocked:kind=permission,working,done,clear", "status lifecycle");
+        Check(string.Join(",", frames) == "idle,working,blocked:kind=permission,error,working,blocked:kind=permission,working,done,working,blocked:kind=question,blocked:kind=permission,working,done,working,error,clear", "status lifecycle");
+        Faults();
         using (var shortFrame = new MemoryStream(new byte[] { 0xff, 0xff, 0xff, 0xff }))
             try { Wire.Read(shortFrame, CancellationToken.None).GetAwaiter().GetResult(); throw new Exception("invalid size accepted"); }
             catch (InvalidDataException) {}
-        Console.WriteLine("Passed framing, pipe timeout, ACK replay, routing, permission correlation, stale turn and clear checks.");
+        Console.WriteLine("Passed framing, pipe timeout, ACK replay, routing, out-of-order permission, blocked recovery, stale turn and clear checks.");
     }
 }

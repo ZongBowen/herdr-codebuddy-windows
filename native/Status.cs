@@ -2,79 +2,116 @@ using System.Collections.Generic;
 
 internal sealed class Status
 {
-    string session, turn, generation;
-    readonly HashSet<string> retiredSessions = new HashSet<string>();
-    readonly HashSet<string> retiredTurns = new HashSet<string>();
-    readonly HashSet<string> pending = new HashSet<string>();
-    bool blocked;
+    const int Limit = 64;
+    internal string Session { get; private set; }
+    internal int Ignored { get; private set; }
+    internal int Unresolved { get; private set; }
     internal string Current { get; private set; }
+    string turn, generation;
+    bool prompted, permissionSignal;
+    readonly Queue<string> retiredSessions = new Queue<string>(), retiredTurns = new Queue<string>();
+    readonly HashSet<string> permissions = new HashSet<string>(), questions = new HashSet<string>();
+
+    static void Retire(Queue<string> retired, string value)
+    {
+        if (value == null) return;
+        if (retired.Count == Limit) retired.Dequeue();
+        retired.Enqueue(value);
+    }
 
     void EndTurn()
     {
-        if (turn != null) retiredTurns.Add(turn);
+        Retire(retiredTurns, turn);
         turn = generation = null;
-        pending.Clear();
-        blocked = false;
+        permissions.Clear();
+        questions.Clear();
+        prompted = permissionSignal = false;
+    }
+
+    void Working()
+    {
+        if (questions.Count > 0) Current = "blocked:kind=question";
+        else if (permissionSignal && permissions.Count > 0) Current = "blocked:kind=permission";
+        else Current = turn != null || prompted ? "working" : "idle";
     }
 
     internal void Apply(Dictionary<string, object> data)
     {
-        string name = Wire.Field(data, "event"), sid = Wire.Field(data, "session_id");
-        string tid = Wire.Field(data, "turn_id"), gid = Wire.Field(data, "generation_id");
-        string request = Wire.Field(data, "request_id");
-        if (sid == null || retiredSessions.Contains(sid)) return;
+        var name = Wire.Field(data, "event");
+        var sid = Wire.Field(data, "session_id");
+        var tid = Wire.Field(data, "turn_id");
+        var gid = Wire.Field(data, "generation_id");
+        var request = Wire.Field(data, "request_id");
+        if (sid == null || retiredSessions.Contains(sid)) { Ignored++; return; }
         if (name == "session.start") {
-            if (sid == session) return;
-            if (session != null) retiredSessions.Add(session);
+            if (sid == Session) return;
+            Retire(retiredSessions, Session);
             EndTurn();
             retiredTurns.Clear();
-            session = sid;
+            Session = sid;
             Current = "idle";
             return;
         }
-        // A trusted root turn can recover from a missed startup report.
-        if (session == null && name == "turn.start" && tid != null) session = sid;
-        if (sid != session) return;
+        if (Session == null && name == "turn.start" && tid != null) Session = sid;
+        if (sid != Session) { Ignored++; return; }
         switch (name) {
         case "session.end":
-            retiredSessions.Add(session);
-            session = null;
+            Current = Wire.Field(data, "reason") == "error" ? "error" : "clear";
+            Retire(retiredSessions, Session);
+            Session = null;
             EndTurn();
             return;
+        case "prompt.submit":
+            if (turn == null) { prompted = true; Working(); }
+            return;
         case "turn.start":
-            if (tid == null || tid == turn || retiredTurns.Contains(tid)) return;
+            if (tid == null || tid == turn || retiredTurns.Contains(tid)) { Ignored++; return; }
             EndTurn();
             turn = tid;
             generation = gid;
-            Current = "working";
+            Working();
+            return;
+        case "session.compact": return;
+        }
+        if ((turn == null && !prompted) || (turn != null && tid != null && turn != tid)
+            || (gid != null && generation != null && gid != generation)
+            || (tid != null && retiredTurns.Contains(tid))) { Ignored++; return; }
+        switch (name) {
+        case "classic.Stop":
+            if (gid == null || Wire.Field(data, "reason") != "aborted") { Ignored++; return; }
+            EndTurn();
+            Current = "idle";
             return;
         case "turn.complete":
-            if (turn == null || tid != turn) return;
+            if (tid == null) { Ignored++; return; }
             var reason = Wire.Field(data, "reason");
-            if (reason == "error") Current = "error";
-            else if (reason == "aborted") Current = "idle";
-            else if (reason == "answer" && !blocked) Current = "done";
-            else return;
+            int left = permissions.Count + questions.Count;
+            Unresolved += left;
+            Current = reason == "aborted" ? "idle" : reason == "answer" && left == 0 ? "done" : "error";
+            if (turn == null) turn = tid;
             EndTurn();
             return;
-        }
-        if (turn == null || generation == null || gid != generation) return;
-        switch (name) {
         case "classic.PermissionRequest":
-            if (request != null) pending.Add(request);
-            return;
+        case "classic.Elicitation":
+            var set = name == "classic.PermissionRequest" ? permissions : questions;
+            if (request == null || set.Count >= Limit) { Ignored++; return; }
+            set.Add(request);
+            break;
         case "classic.Notification":
-            if (pending.Count > 0 && Wire.Field(data, "notification_type") == "permission_prompt") {
-                blocked = true;
-                Current = "blocked:kind=permission";
+            switch (Wire.Field(data, "notification_type")) {
+            case "permission_prompt": permissionSignal = true; break;
+            default: Ignored++; return;
             }
-            return;
+            break;
+        case "classic.ElicitationResult":
+            if (request == null || !questions.Remove(request)) { Ignored++; return; }
+            break;
         case "tool.call.complete":
-            if (request != null && pending.Remove(request) && pending.Count == 0 && blocked) {
-                blocked = false;
-                Current = "working";
-            }
-            return;
+            if (request == null || !permissions.Remove(request)) { Ignored++; return; }
+            if (permissions.Count == 0) permissionSignal = false;
+            break;
+        default: Ignored++; return;
         }
+        Working();
     }
 }
