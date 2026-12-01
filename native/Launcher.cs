@@ -66,12 +66,10 @@ internal static class Launcher
     {
         if (!file.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase))
             return new ProcessStartInfo(file, String.Join(" ", args.Select(Quote))) { UseShellExecute = false };
-        // npm's cmd-shim expands its own directory in an unquoted SET. Resolve the
-        // standard, argument-free Node wrapper when that directory has cmd syntax.
-        if (Path.GetDirectoryName(file).IndexOfAny("&()!^%".ToCharArray()) >= 0) {
-            var npm = NpmNodeCommand(file, args);
-            if (npm != null) return npm;
-        }
+        // npm's cmd-shim expands its own directory in an unquoted SET and can wait
+        // for batch termination after Ctrl+C. Resolve the standard Node wrapper.
+        var npm = NpmNodeCommand(file, args);
+        if (npm != null) return npm;
         // Expand private variables exactly once inside double quotes. All permitted
         // values are paths, switches or a validated resume ID, never shell fragments.
         var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe")) { UseShellExecute = false };

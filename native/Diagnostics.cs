@@ -6,6 +6,8 @@ using System.Linq;
 
 internal static class Diagnostics
 {
+    const int MaxSessions = 128;
+    static readonly TimeSpan SessionAge = TimeSpan.FromDays(90);
     internal static string DirectoryPath {
         get { return Path.Combine(Launcher.Env("XDG_STATE_HOME") ?? Environment.GetFolderPath(
             Environment.SpecialFolder.LocalApplicationData), "herdr-codebuddy", "state"); }
@@ -31,12 +33,26 @@ internal static class Diagnostics
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string dir = Path.Combine(DirectoryPath, "sessions");
         if (Directory.Exists(dir)) foreach (var path in Directory.GetFiles(dir, "*.json").OrderByDescending(File.GetLastWriteTimeUtc)) {
-            var row = Wire.Json.Deserialize<Dictionary<string,object>>(File.ReadAllText(path));
+            Dictionary<string,object> row = null;
+            try { row = Wire.Json.Deserialize<Dictionary<string,object>>(File.ReadAllText(path)); }
+            catch (Exception) { RemoveSession(path); continue; }
             string sid = Wire.Field(row, "session_id"), cwd = Wire.Field(row, "cwd");
+            var stale = DateTime.UtcNow - File.GetLastWriteTimeUtc(path) > SessionAge;
             if (sid != null && Launcher.ResumeId(sid) && Directory.Exists(cwd)
-                && Wire.Field(row, "core") == Launcher.Env("HC_TERMINAL_SOCKET") && seen.Add(sid)) records.Add(row);
+                && !stale && Wire.Field(row, "core") == Launcher.Env("HC_TERMINAL_SOCKET") && seen.Add(sid)) {
+                if (records.Count < MaxSessions) records.Add(row);
+                else RemoveSession(path);
+            } else if (!Directory.Exists(cwd) || stale || sid == null || !Launcher.ResumeId(sid)) {
+                RemoveSession(path);
+            }
         }
         return records;
+    }
+
+    static void RemoveSession(string path)
+    {
+        try { File.Delete(path); } catch (IOException) { Launcher.Debug("session cleanup " + path); }
+        catch (UnauthorizedAccessException) { Launcher.Debug("session cleanup " + path); }
     }
 
     static string Version(string cli)
@@ -47,9 +63,20 @@ internal static class Diagnostics
         using (var p = Process.Start(info)) {
             var output = p.StandardOutput.ReadToEndAsync();
             p.StandardError.ReadToEndAsync();
-            if (!p.WaitForExit(5000)) { p.Kill(); return null; }
+            if (!p.WaitForExit(5000)) { KillTree(p); return null; }
             return p.ExitCode == 0 && output.Wait(500) ? output.Result.Trim() : null;
         }
+    }
+
+    static void KillTree(Process process)
+    {
+        try {
+            using (var taskkill = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "taskkill.exe"),
+                "/PID " + process.Id + " /T /F") { UseShellExecute = false, CreateNoWindow = true })) {
+                taskkill.WaitForExit(1000);
+            }
+        } catch (Exception e) { Launcher.Debug("version process cleanup " + e.GetType().Name); }
+        try { if (!process.HasExited) process.Kill(); } catch (Exception) {}
     }
 
     internal static int Doctor(string cli, string plugin, bool files, bool json)
@@ -69,8 +96,10 @@ internal static class Diagnostics
                 try {
                     using (var p = Process.GetProcessById((int)observed["bridge_pid"]))
                         active = !p.HasExited && p.StartTime.ToUniversalTime().ToString("o") == Wire.Field(observed, "bridge_started");
-                } catch (ArgumentException) { active = false; }
-                catch (InvalidOperationException) { active = false; }
+                } catch (ArgumentException e) { active = false; Launcher.Debug("bridge probe " + e.GetType().Name); }
+                catch (InvalidOperationException e) { active = false; Launcher.Debug("bridge probe " + e.GetType().Name); }
+                catch (System.ComponentModel.Win32Exception e) { active = false; Launcher.Debug("bridge probe " + e.GetType().Name); }
+                catch (UnauthorizedAccessException e) { active = false; Launcher.Debug("bridge probe " + e.GetType().Name); }
             }
             var marker = Wire.Field(observed, "marker");
             bool loaded = observed.ContainsKey("mod_loaded") && Equals(observed["mod_loaded"], true);

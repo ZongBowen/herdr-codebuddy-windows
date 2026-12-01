@@ -37,6 +37,26 @@ if ($LASTEXITCODE) { throw 'Uninstall failed' }
 $table = Get-Content -Raw $file | ConvertFrom-Json
 if ($table.programs.codebuddy.name -ne 'Custom CodeBuddy' -or $table.programs.'codebuddy-resume') { throw 'Config ownership' }
 if (Test-Path (Join-Path $dir 'bin/herdr-codebuddy.exe')) { throw 'Entry still installed' }
+$relative = Join-Path $base 'relative-package'
+$relativeApp = Join-Path $base 'relative-app'
+Push-Location $base
+try {
+    & $install -InstallDirectory '.\relative-package' -AppDirectory '.\relative-app' -NoPath
+    if (!(Test-Path (Join-Path $relative 'installation.json'))) { throw 'Relative install path was not resolved from PowerShell location' }
+} finally { Pop-Location }
+& (Join-Path $relative 'uninstall.ps1')
+$failed = Join-Path $base 'failed'
+$failedApp = Join-Path $base 'failed-app'
+[void][IO.Directory]::CreateDirectory($failedApp)
+$custom = @{programs=@{codebuddy=@{name='User CodeBuddy'; icon='icons/agent.svg'; run=@('custom','run')}}}
+[IO.File]::WriteAllText((Join-Path $failedApp 'programs.json'), ($custom | ConvertTo-Json -Depth 10))
+try {
+    & $install -InstallDirectory $failed -AppDirectory $failedApp -NoPath
+    throw 'Conflicting first install unexpectedly succeeded'
+} catch {}
+if (!(Test-Path (Join-Path $failed 'uninstall.ps1'))) { throw 'Failed install left no recovery entry' }
+& (Join-Path $failed 'uninstall.ps1')
+if (Test-Path (Join-Path $failed 'installation.json')) { throw 'Failed install was not recoverable' }
 $legacy = [ordered]@{ name='CodeBuddy'; icon='icons/agent.svg'; run=@((Join-Path $root 'bin/herdr-codebuddy.exe'),'run')
     match=@('herdr-codebuddy','cbc'); tint=$true }
 [IO.File]::WriteAllText($file, (@{programs=@{codebuddy=$legacy}} | ConvertTo-Json -Depth 10))

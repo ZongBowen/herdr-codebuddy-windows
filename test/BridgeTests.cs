@@ -67,6 +67,21 @@ internal static class BridgeTests
         }
     }
 
+    static void PromptGeneration()
+    {
+        var status = new Status();
+        status.Apply(new Dictionary<string, object> {
+            {"event", "session.start"}, {"session_id", "s"} });
+        status.Apply(new Dictionary<string, object> {
+            {"event", "prompt.submit"}, {"session_id", "s"}, {"generation_id", "new"} });
+        status.Apply(new Dictionary<string, object> {
+            {"event", "classic.Stop"}, {"session_id", "s"}, {"generation_id", "old"}, {"reason", "aborted"} });
+        Check(status.Current == "working", "stale prompt stop ended current prompt");
+        status.Apply(new Dictionary<string, object> {
+            {"event", "classic.Stop"}, {"session_id", "s"}, {"generation_id", "new"}, {"reason", "aborted"} });
+        Check(status.Current == "idle", "current prompt stop was ignored");
+    }
+
     static void Run()
     {
         var frames = new List<string>();
@@ -98,7 +113,7 @@ internal static class BridgeTests
             Check(frames.Count == 3, "out-of-order permission status");
             send("tool.call.complete", "s", null, "unrelated", null);
             send("turn.complete", "s", "t", null, "answer");
-            Check(frames.Count == 4 && frames[3] == "error", "blocked turn did not recover");
+            Check(frames.Count == 4 && frames[3] == "done" && bridge.Unresolved == 1, "blocked turn did not recover");
             send("turn.start", "s", "t2", null, null);
             send("classic.PermissionRequest", "s", null, "b", null);
             send("classic.Notification", "s", null, null, null);
@@ -126,8 +141,9 @@ internal static class BridgeTests
             bridge.Finish();
             bridge.Finish();
         }
-        Check(string.Join(",", frames) == "idle,working,blocked:kind=permission,error,working,blocked:kind=permission,working,done,working,blocked:kind=question,blocked:kind=permission,working,done,working,error,clear", "status lifecycle");
+        Check(string.Join(",", frames) == "idle,working,blocked:kind=permission,done,working,blocked:kind=permission,working,done,working,blocked:kind=question,blocked:kind=permission,working,done,working,done,clear", "status lifecycle");
         Faults();
+        PromptGeneration();
         using (var shortFrame = new MemoryStream(new byte[] { 0xff, 0xff, 0xff, 0xff }))
             try { Wire.Read(shortFrame, CancellationToken.None).GetAwaiter().GetResult(); throw new Exception("invalid size accepted"); }
             catch (InvalidDataException) {}

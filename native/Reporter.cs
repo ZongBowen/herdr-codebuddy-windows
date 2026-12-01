@@ -29,9 +29,13 @@ internal static class Reporter
                 await Wire.Write(pipe, body, CancellationToken.None);
                 var ack = Wire.Json.Deserialize<Dictionary<string, object>>(await Wire.Read(pipe, CancellationToken.None));
                 if (!Equals(ack["seq"], seq) || !Equals(ack["v"], 1)) return 6;
-                return Equals(ack["ok"], true) ? 0 : 5;
+                if (Equals(ack["ok"], true)) return 0;
+                object rawError;
+                var error = ack.TryGetValue("error", out rawError) ? rawError as string : null;
+                return error == "output_busy" || error == "write_failed" || error == "output_full" ? 7 : 5;
             } catch (IOException) { return 6; }
             catch (ArgumentException) { return 6; }
+            catch (InvalidDataException) { return 6; }
             catch (KeyNotFoundException) { return 6; }
         }
     }

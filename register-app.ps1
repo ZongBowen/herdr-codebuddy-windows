@@ -1,7 +1,8 @@
 #Requires -Version 5.1
 param([string]$AppDirectory, [string]$BinDirectory = (Join-Path $PSScriptRoot 'bin'), [switch]$UsePath,
       [switch]$Unregister, [string[]]$Keys = @('codebuddy', 'codebuddy-resume'), [switch]$Plan,
-      [string]$LegacyExecutable = (Join-Path $PSScriptRoot 'bin/herdr-codebuddy.exe'), [switch]$RestoreLegacy)
+      [string]$LegacyExecutable = (Join-Path $PSScriptRoot 'bin/herdr-codebuddy.exe'), [switch]$RestoreLegacy,
+      [string]$ManagedEntriesJson)
 $ErrorActionPreference = 'Stop'
 if (!$AppDirectory) { $AppDirectory = $env:HERDR_APP_HOME }
 if (!$AppDirectory) {
@@ -15,14 +16,25 @@ function Read-Table([string]$Json) {
     return (New-Object System.Web.Script.Serialization.JavaScriptSerializer).DeserializeObject($Json)
 }
 function SameEntry($Old, $Expected) {
-    if ($Old -isnot [System.Collections.IDictionary] -or $Old.Count -ne $Expected.Count) { return $false }
-    foreach ($field in $Expected.Keys) {
-        if ((ConvertTo-Json -InputObject $Old[$field] -Compress) -cne
-            (ConvertTo-Json -InputObject $Expected[$field] -Compress)) { return $false }
+    if ($null -eq $Old -or $null -eq $Expected) { return $false }
+    $oldFields = if ($Old -is [System.Collections.IDictionary]) { @($Old.Keys) } else { @($Old.PSObject.Properties.Name) }
+    $expectedFields = if ($Expected -is [System.Collections.IDictionary]) { @($Expected.Keys) } else { @($Expected.PSObject.Properties.Name) }
+    if ($oldFields.Count -ne $expectedFields.Count) { return $false }
+    foreach ($field in $expectedFields) {
+        $oldValue = if ($Old -is [System.Collections.IDictionary]) { $Old[$field] } else { $Old.$field }
+        $expectedValue = if ($Expected -is [System.Collections.IDictionary]) { $Expected[$field] } else { $Expected.$field }
+        if ((ConvertTo-Json -InputObject $oldValue -Compress) -cne (ConvertTo-Json -InputObject $expectedValue -Compress)) { return $false }
     }
     return $true
 }
-$exe = [IO.Path]::GetFullPath((Join-Path $BinDirectory 'herdr-codebuddy-app.exe'))
+function Resolve-FileSystemPath([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { throw 'Path cannot be empty' }
+    return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+}
+$AppDirectory = Resolve-FileSystemPath $AppDirectory
+$BinDirectory = Resolve-FileSystemPath $BinDirectory
+$LegacyExecutable = Resolve-FileSystemPath $LegacyExecutable
+$exe = Join-Path $BinDirectory 'herdr-codebuddy-app.exe'
 if (!$Unregister -and ![IO.File]::Exists($exe)) { throw "Build or install $exe first" }
 $entries = (Read-Table ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'integration/programs.json')))).programs
 $file = Join-Path $AppDirectory 'programs.json'
@@ -36,12 +48,25 @@ $changed = @()
 $legacy = @{ name='CodeBuddy'; icon='icons/agent.svg'; run=@($LegacyExecutable,'run')
     match=@('herdr-codebuddy','cbc'); tint=$true }
 $migrated = $false
+$managed = if ($ManagedEntriesJson) { Read-Table $ManagedEntriesJson } else { @{} }
 foreach ($key in $Keys) {
     $entry = $entries[$key]
     $entry.run[0] = if ($UsePath) { 'herdr-codebuddy-app.exe' } else { $exe }
     $old = $table.programs[$key]
     if ($null -ne $old) {
         if (!(SameEntry $old $entry)) {
+            $prior = if ($managed -is [System.Collections.IDictionary]) { $managed[$key] } else { $managed.$key }
+            if (!$Unregister -and (SameEntry $old $prior)) {
+                $table.programs[$key] = $entry
+                $changed += $key
+                continue
+            }
+            if ($Unregister -and (SameEntry $old $prior)) {
+                if ($RestoreLegacy -and $key -eq 'codebuddy') { $table.programs[$key] = $legacy }
+                else { [void]$table.programs.Remove($key) }
+                $changed += $key
+                continue
+            }
             if (!$Unregister -and $key -eq 'codebuddy' -and (SameEntry $old $legacy)) {
                 $table.programs[$key] = $entry
                 $changed += $key

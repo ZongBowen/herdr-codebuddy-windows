@@ -47,6 +47,9 @@ internal sealed class Server : IDisposable
     int[] failures = new int[4];
     string lastEvent, sessionId, lastTime;
     bool listening = true;
+    internal int Unresolved { get { lock (gate) return status.Unresolved; } }
+    readonly BlockingCollection<Action> diagnosticsQueue;
+    readonly Thread diagnosticsWriter;
 
     internal Server(string route, string terminal, Action<string> emit, bool diagnostics = false,
         Func<NamedPipeServerStream> open = null, FirstMessage first = null)
@@ -57,6 +60,11 @@ internal sealed class Server : IDisposable
         this.diagnostics = diagnostics;
         this.first = first;
         this.open = open ?? Open;
+        if (diagnostics) {
+            diagnosticsQueue = new BlockingCollection<Action>(256);
+            diagnosticsWriter = new Thread(DiagnosticsLoop) { IsBackground = true };
+            diagnosticsWriter.Start();
+        }
         acl = new PipeSecurity();
         acl.SetAccessRuleProtection(true, false);
         acl.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
@@ -162,9 +170,12 @@ internal sealed class Server : IDisposable
                     if (status.Session != null && sessionId != status.Session) {
                         sessionId = status.Session;
                         Guid sessionGuid;
-                        if (diagnostics && Guid.TryParse(sessionId, out sessionGuid))
-                            Diagnostics.Save(Path.Combine("sessions", Launcher.Scope() + "-" + sessionGuid.ToString("N")),
-                                new { session_id = sessionId, cwd = Environment.CurrentDirectory, core = Launcher.Env("HC_TERMINAL_SOCKET") });
+                        if (diagnostics && Guid.TryParse(sessionId, out sessionGuid)) {
+                            var sessionFile = Path.Combine("sessions", Launcher.Scope() + "-" + sessionGuid.ToString("N"));
+                            var sessionRecord = new { session_id = sessionId, cwd = Environment.CurrentDirectory,
+                                core = Launcher.Env("HC_TERMINAL_SOCKET") };
+                            QueueDiagnostic(() => Diagnostics.Save(sessionFile, sessionRecord));
+                        }
                     }
                     int.TryParse(Wire.Field(obj, "drops"), out drops);
                     var counters = Wire.Field(obj, "failures");
@@ -214,22 +225,34 @@ internal sealed class Server : IDisposable
     void Snapshot()
     {
         if (!diagnostics) return;
-        lock (snapshotGate) {
-            object snapshot;
-            lock (gate) snapshot = new { terminal, bridge_pid = System.Diagnostics.Process.GetCurrentProcess().Id,
-                first_message = first == null ? null : first.Result, session_id = sessionId, cwd = Environment.CurrentDirectory,
-                core = Launcher.Env("HC_TERMINAL_SOCKET"), route_active = !closed && listening, listener_failed = !listening,
-                bridge_started = started, marker = closed ? null : Path.GetFileName(marker),
-                mod_loaded = applied > 0 || File.Exists(marker), mod_observed = applied > 0,
-                last_event = lastEvent, last_event_utc = lastTime,
-                received, applied, ignored = status.Ignored, unresolved = status.Unresolved, osc_written = written,
-                rejected, frame_failures = framesFailed, write_failures = writeFailures, reopen_failures = reopenFailures,
-                queue_drops = drops, reporter_connect = failures[0], reporter_timeout = failures[1],
-                reporter_rejected = failures[2], reporter_frame = failures[3] };
-            Diagnostics.Save(Launcher.Scope(), snapshot);
+        object snapshot;
+        lock (gate) snapshot = new { terminal, bridge_pid = System.Diagnostics.Process.GetCurrentProcess().Id,
+            first_message = first == null ? null : first.Result, session_id = sessionId, cwd = Environment.CurrentDirectory,
+            core = Launcher.Env("HC_TERMINAL_SOCKET"), route_active = !closed && listening, listener_failed = !listening,
+            bridge_started = started, marker = closed ? null : Path.GetFileName(marker),
+            mod_loaded = applied > 0 || File.Exists(marker), mod_observed = applied > 0,
+            last_event = lastEvent, last_event_utc = lastTime,
+            received, applied, ignored = status.Ignored, unresolved = status.Unresolved, osc_written = written,
+            rejected, frame_failures = framesFailed, write_failures = writeFailures, reopen_failures = reopenFailures,
+            queue_drops = drops, reporter_connect = failures[0], reporter_timeout = failures[1],
+            reporter_rejected = failures[2], reporter_frame = failures[3] };
+        QueueDiagnostic(() => Diagnostics.Save(Launcher.Scope(), snapshot));
+    }
+
+    void QueueDiagnostic(Action action)
+    {
+        if (!diagnostics) return;
+        try {
+            if (!diagnosticsQueue.TryAdd(action)) Launcher.Debug("diagnostic queue full");
+        } catch (InvalidOperationException) { }
+    }
+
+    void DiagnosticsLoop()
+    {
+        foreach (var action in diagnosticsQueue.GetConsumingEnumerable()) {
+            try { action(); } catch (Exception e) { Launcher.Debug("diagnostics " + e.GetType().Name); }
         }
     }
-    readonly object snapshotGate = new object();
 
     internal void Finish()
     {
@@ -245,6 +268,10 @@ internal sealed class Server : IDisposable
         }
         writer.Join(500);
         Snapshot();
+        if (diagnostics) {
+            diagnosticsQueue.CompleteAdding();
+            diagnosticsWriter.Join(500);
+        }
         if (diagnostics && marker != null) {
             try { File.Delete(marker); } catch (IOException) {}
         }

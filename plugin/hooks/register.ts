@@ -110,7 +110,9 @@ export function register(on: On): void {
             try {
               const code = (await $.process.run(argv, { timeoutMs: 250 })).exitCode;
               if (code === 0) return;
-              failures[code >= 3 && code <= 6 ? code - 3 : 3]++;
+              if (code === 5) { failures[2]++; break; }
+              if (code === 7) failures[1]++;
+              else failures[code >= 3 && code <= 6 ? code - 3 : 3]++;
             } catch { failures[1]++; }
           }
         } });

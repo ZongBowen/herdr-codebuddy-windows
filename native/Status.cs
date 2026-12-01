@@ -9,6 +9,7 @@ internal sealed class Status
     internal string Current { get; private set; }
     string turn, generation;
     bool prompted, permissionSignal;
+    string promptedGeneration;
     readonly Queue<string> retiredSessions = new Queue<string>(), retiredTurns = new Queue<string>();
     readonly HashSet<string> permissions = new HashSet<string>(), questions = new HashSet<string>();
 
@@ -26,6 +27,7 @@ internal sealed class Status
         permissions.Clear();
         questions.Clear();
         prompted = permissionSignal = false;
+        promptedGeneration = null;
     }
 
     void Working()
@@ -62,7 +64,11 @@ internal sealed class Status
             EndTurn();
             return;
         case "prompt.submit":
-            if (turn == null) { prompted = true; Working(); }
+            if (turn == null) {
+                prompted = true;
+                promptedGeneration = gid;
+                Working();
+            }
             return;
         case "turn.start":
             if (tid == null || tid == turn || retiredTurns.Contains(tid)) { Ignored++; return; }
@@ -78,7 +84,9 @@ internal sealed class Status
             || (tid != null && retiredTurns.Contains(tid))) { Ignored++; return; }
         switch (name) {
         case "classic.Stop":
-            if (gid == null || Wire.Field(data, "reason") != "aborted") { Ignored++; return; }
+            if (gid == null || Wire.Field(data, "reason") != "aborted"
+                || (turn == null && promptedGeneration != null && gid != promptedGeneration)
+                || (turn != null && generation != null && gid != generation)) { Ignored++; return; }
             EndTurn();
             Current = "idle";
             return;
@@ -87,7 +95,9 @@ internal sealed class Status
             var reason = Wire.Field(data, "reason");
             int left = permissions.Count + questions.Count;
             Unresolved += left;
-            Current = reason == "aborted" ? "idle" : reason == "answer" && left == 0 ? "done" : "error";
+            bool failed = reason == "error" || reason == "failed" || reason == "failure"
+                || reason == "api_error" || reason == "tool_error";
+            Current = reason == "aborted" ? "idle" : failed ? "error" : "done";
             if (turn == null) turn = tid;
             EndTurn();
             return;
